@@ -13,18 +13,17 @@ struct Args {
 struct Package {
     name: String,
     version: String,
+    release: String,
     source: String,
     dependencies: String,
     build_recipe: Vec<String>,
 }
 
 const PORTS: &str = "/usr/ports";
+const WORK: &str = ".";
 
 // Function to run external processes.
-fn run(dir: &str, program: &str, args: &[&str]) -> std::io::Result<(u32, ExitStatus)> {
-    if !dir.is_empty() {
-        env::set_current_dir(dir)?;
-    }
+fn run(program: &str, args: &[&str]) -> std::io::Result<(u32, ExitStatus)> {
     let mut to_run = Command::new(program).args(args).spawn()?;
     let pid = to_run.id();
     let status = to_run.wait()?;
@@ -35,7 +34,7 @@ fn run(dir: &str, program: &str, args: &[&str]) -> std::io::Result<(u32, ExitSta
 fn fetch(url: &str) -> std::io::Result<(u32, ExitStatus)> {
     let func = "curl";
     let func_args = ["-fL", "-#", "-O", url];
-    run("", func, &func_args)
+    run(func, &func_args)
 }
 
 // Build recipe, this is the next step to parse.
@@ -43,11 +42,8 @@ fn build(pkg: &Package) -> std::io::Result<()> {
     let extr_func = "tar";
     let archive = format!("{}-{}.tar.gz", pkg.name, pkg.version);
     let extr_func_args = ["-xf", archive.as_str()];
-    let config_func = "./configure";
-    let config_func_args = ["--prefix=/usr"];
-    let make_func = "make";
 
-    let (pid, status) = run("", extr_func, &extr_func_args)?;
+    let (pid, status) = run(extr_func, &extr_func_args)?;
     if !status.success() {
         let code = status.code().unwrap_or(-1);
         return Err(io::Error::other(format!(
@@ -55,23 +51,31 @@ fn build(pkg: &Package) -> std::io::Result<()> {
             pid, extr_func, code
         )));
     }
-    let dir = format!("{}-{}", pkg.name, pkg.version);
-    let (pid, status) = run(dir.as_str(), config_func, &config_func_args)?;
-    if !status.success() {
-        let code = status.code().unwrap_or(-1);
-        return Err(io::Error::other(format!(
-            "Process {} ({}) failed with exit code {}",
-            pid, extr_func, code
-        )));
+    for instruction_line in &pkg.build_recipe {
+        let mut parts = instruction_line.split_whitespace();
+        if let Some(command) = parts.next() {
+            let args: Vec<&str> = parts.collect();
+            if command == "cd" {
+                let dir = args.first().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cd: missing directory argument",
+                    )
+                })?;
+                env::set_current_dir(dir)?;
+                continue;
+            }
+            let (pid, status) = run(&command, &args)?;
+            if !status.success() {
+                let code = status.code().unwrap_or(-1);
+                return Err(io::Error::other(format!(
+                    "Process {} ({}) failed with exit code {}",
+                    pid, command, code
+                )));
+            }
+        }
     }
-    let (pid, status) = run("", make_func, &[])?;
-    if !status.success() {
-        let code = status.code().unwrap_or(-1);
-        return Err(io::Error::other(format!(
-            "Process {} ({}) failed with exit code {}",
-            pid, extr_func, code
-        )));
-    }
+
     Ok(())
 }
 
@@ -93,6 +97,7 @@ fn pkg_load(name: &str) -> std::io::Result<Package> {
     let file_path = format!("{}/{}/Pkgfile", PORTS, name);
     let contents = read_file(&file_path)?;
     let mut pkg = Package {
+        release: "".to_string(),
         source: "".to_string(),
         name: "".to_string(),
         version: "".to_string(),
@@ -100,22 +105,62 @@ fn pkg_load(name: &str) -> std::io::Result<Package> {
         build_recipe: vec![],
     };
 
-    for (_, line) in contents.lines().enumerate() {
-        if line.contains("=") {
-            let parts: Vec<&str> = line.split("=").collect();
-            if parts[0] == "name" {
-                pkg.name = parts[1].to_string();
-            }
-            if parts[0] == "version" {
-                pkg.version = parts[1].to_string();
-            }
-            if parts[0] == "source" {
-                pkg.source = parts[1].to_string();
-            }
-            if parts[0] == "dependencies" {
-                pkg.dependencies = parts[1].to_string();
-            }
+    let mut file_lines = contents.lines().enumerate();
+    if let Some((line_num, line)) = file_lines.next() {
+        if !line.contains("=") {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}."
+            )));
         }
+        let parts: Vec<&str> = line.split("=").collect();
+        if parts[0] != "name" {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}. This should be the package name."
+            )));
+        }
+        pkg.name = parts[1].to_string();
+    }
+    if let Some((line_num, line)) = file_lines.next() {
+        if !line.contains("=") {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}."
+            )));
+        }
+        let parts: Vec<&str> = line.split("=").collect();
+        if parts[0] != "version" {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}. This should be the package version."
+            )));
+        }
+        pkg.version = parts[1].to_string();
+    }
+    if let Some((line_num, line)) = file_lines.next() {
+        if !line.contains("=") {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}."
+            )));
+        }
+        let parts: Vec<&str> = line.split("=").collect();
+        if parts[0] != "release" {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}. This should be the package release."
+            )));
+        }
+        pkg.release = parts[1].to_string();
+    }
+    if let Some((line_num, line)) = file_lines.next() {
+        if !line.contains("=") {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}."
+            )));
+        }
+        let parts: Vec<&str> = line.split("=").collect();
+        if parts[0] != "source" {
+            return Err(io::Error::other(format!(
+                "Wrong file format at {line_num}. This should be the package source."
+            )));
+        }
+        pkg.source = parts[1].to_string();
     }
 
     let replaced = pkg
@@ -127,6 +172,25 @@ fn pkg_load(name: &str) -> std::io::Result<Package> {
         .trim_start_matches('(')
         .trim_end_matches(')')
         .to_string();
+
+    let replaced_contents = contents
+        .replace("$name", &pkg.name)
+        .replace("$version", &pkg.version)
+        .replace("$PKG", WORK);
+    let mut in_build = false;
+    for line in replaced_contents.lines() {
+        let trimmed = line.trim();
+        if !in_build {
+            if trimmed == "build() {" {
+                in_build = true;
+            }
+            continue;
+        }
+        if trimmed == "}" {
+            break;
+        }
+        pkg.build_recipe.push(trimmed.to_string());
+    }
     Ok(pkg)
 }
 
