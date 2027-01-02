@@ -15,12 +15,12 @@ struct Package {
     version: String,
     release: String,
     source: String,
-    dependencies: String,
+    // dependencies: String,
     build_recipe: Vec<String>,
 }
 
 const PORTS: &str = "/usr/ports";
-const WORK: &str = ".";
+const WORK: &str = "/tmp/krustypkg";
 
 // Function to run external processes.
 fn run(program: &str, args: &[&str]) -> std::io::Result<(u32, ExitStatus)> {
@@ -31,7 +31,10 @@ fn run(program: &str, args: &[&str]) -> std::io::Result<(u32, ExitStatus)> {
 }
 
 // Just a simple curl call as a process
-fn fetch(url: &str) -> std::io::Result<(u32, ExitStatus)> {
+fn fetch(url: &str, dir: &str) -> std::io::Result<(u32, ExitStatus)> {
+    if !dir.is_empty() {
+        env::set_current_dir(dir)?;
+    }
     let func = "curl";
     let func_args = ["-fL", "-#", "-O", url];
     run(func, &func_args)
@@ -80,7 +83,7 @@ fn build(pkg: &Package) -> std::io::Result<()> {
 }
 
 fn process_package(pkg: &Package) -> std::io::Result<()> {
-    let (pid, status) = fetch(&pkg.source)?;
+    let (pid, status) = fetch(&pkg.source, format!("{}/{}/src", WORK, &pkg.name).as_str())?;
     if !status.success() {
         eprintln!("{pid} failed to fetch with status {status}");
         return Err(io::Error::other(format!("Failed on fetch.")));
@@ -94,6 +97,24 @@ fn read_file(path: &str) -> std::io::Result<String> {
 }
 
 fn pkg_load(name: &str) -> std::io::Result<Package> {
+    let dirs = [
+        format!("{}/{}", WORK, &name),
+        format!("{}/{}/src", WORK, &name),
+        format!("{}/{}/pkg", WORK, &name),
+    ];
+
+    let (pid, status) = run("rm", &["-rf", &dirs[0]])?;
+    if !status.success() {
+        eprintln!("{pid} failed to clean with status {status}");
+        return Err(io::Error::other(format!("Failed on clean.")));
+    }
+    for dir in &dirs {
+        let (pid, status) = run("mkdir", &["-p", &dir])?;
+        if !status.success() {
+            eprintln!("{pid} failed to create {dir} directory with status {status}");
+            return Err(io::Error::other(format!("Failed on create {dir}.")));
+        }
+    }
     let file_path = format!("{}/{}/Pkgfile", PORTS, name);
     let contents = read_file(&file_path)?;
     let mut pkg = Package {
@@ -101,7 +122,7 @@ fn pkg_load(name: &str) -> std::io::Result<Package> {
         source: "".to_string(),
         name: "".to_string(),
         version: "".to_string(),
-        dependencies: "".to_string(),
+        // dependencies: "".to_string(),
         build_recipe: vec![],
     };
 
@@ -176,7 +197,7 @@ fn pkg_load(name: &str) -> std::io::Result<Package> {
     let replaced_contents = contents
         .replace("$name", &pkg.name)
         .replace("$version", &pkg.version)
-        .replace("$PKG", WORK);
+        .replace("$PKG", &dirs[2].as_str());
     let mut in_build = false;
     for line in replaced_contents.lines() {
         let trimmed = line.trim();
